@@ -1,0 +1,2 @@
+# pip install -r requirements.txt   (inside the venv; see README.md)
+-e .[test]

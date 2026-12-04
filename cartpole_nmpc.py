@@ -1,8 +1,11 @@
 """
 cartpole_nmpc.py - NMPC (acados) for the MAXPOS 50/5 linear inverted pendulum rig.
 
+All physical parameters live in params.yaml (shared with the MuJoCo simulation in
+invpend_sim). Set INVPEND_PARAMS or pass --params to use another file.
+
 Contents
-  1. RigParams       - physical parameters (placeholders marked MEASURE/FILL)
+  1. RigParams       - physical parameters, loaded from params.yaml
   2. f_cont()        - equations of motion, written once and used by NumPy *and* CasADi
   3. MaxposScaling   - EtherCAT PDO counts <-> SI state, and SI torque -> 0x6071 per-mille
   4. build_solver()  - acados OCP: swing-up + balance, track and torque constraints
@@ -27,7 +30,7 @@ Lagrangian:  T = 1/2 (M+m) xd^2 + m l cos(th) xd thd + 1/2 Jp thd^2
              V = m g l cos(th)
 
   (M+m) xdd + m l cos(th) thdd = tau/r - b_c xd - F_c tanh(xd/v_eps) + m l sin(th) thd^2   =: F
-  m l cos(th) xdd + Jp thdd    = m g l sin(th) - b_p thd                                  =: G
+  m l cos(th) xdd + Jp thdd    = m g l sin(th) - b_p thd - T_c tanh(thd/w_eps)            =: G
 
   D    = (M+m) Jp - (m l cos th)^2
   xdd  = ( Jp F      - m l cos(th) G ) / D
@@ -63,36 +66,83 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
+from pathlib import Path
 
 import numpy as np
+
+DEFAULT_PARAMS = Path(__file__).resolve().with_name("params.yaml")
+
+
+def params_path(path=None) -> Path:
+    """Explicit path, else $INVPEND_PARAMS, else params.yaml next to this file."""
+    return Path(path or os.environ.get("INVPEND_PARAMS") or DEFAULT_PARAMS)
+
+
+def load_yaml(path=None) -> dict:
+    import yaml
+    with open(params_path(path)) as f:
+        return yaml.safe_load(f)
 
 
 # ======================================================================================
 # 1. Parameters
 # ======================================================================================
-@dataclass
-class RigParams:
-    # --- mechanics: MEASURE / identify on the rig --------------------------------------
-    m_cart: float = 1.00      # kg   cart + carriage + moving belt
-    J_drive: float = 1.0e-5   # kg m^2  rotor + pulley about motor shaft (FILL: EC-max 40 datasheet + pulley)
-    r_pulley: float = 0.015   # m    effective pulley radius (x = r * motor angle) (FILL)
-    m_pend: float = 0.10      # kg
-    l_com: float = 0.15       # m    pivot -> COM
-    J_com: float = 7.5e-4     # kg m^2 about COM (0.3 m uniform rod: m L^2 / 12)
-    b_cart: float = 2.0       # N s/m  viscous cart friction (identify)
-    F_coul: float = 0.5       # N      Coulomb cart friction (identify; smoothed with tanh)
-    b_pend: float = 1.0e-4    # N m s/rad pivot damping (identify from free decay)
-    g: float = 9.81
-    v_eps: float = 0.01       # m/s    Coulomb smoothing width
+# Which params.yaml sections RigParams reads; every key in them must be a field (or listed
+# in _OTHER_KEYS, i.e. owned by the simulation) and every field must be present.
+_RIG_SECTIONS = ("mechanics", "friction", "limits", "drive")
+_OTHER_KEYS = {"mode", "current_loop_tau", "v_max", "velocity_loop"}
 
-    # --- limits --------------------------------------------------------------------------
-    x_max: float = 0.30           # m   soft track limit either side of centre (FILL: leave margin)
-    x_hard: float = 0.38          # m   watchdog trip -> quick stop
-    tau_rated: float = 0.10       # N m placeholder; overwritten from 0x6076 at start-up
-    tau_max_rated: float = 1.5    # torque limit as a multiple of rated (respect I2t / 5 A cont.)
-    tau_rate_rated: float = 30.0  # torque slew limit, multiples of tau_max per second
+
+@dataclass(frozen=True)
+class RigParams:
+    """Physical parameters. No defaults on purpose: the numbers live in params.yaml only.
+    Use RigParams.from_yaml(**overrides) or dataclasses.replace(p, ...) for variants."""
+    # mechanics
+    m_cart: float      # kg      cart + carriage + moving belt
+    J_drive: float     # kg m^2  rotor + pulley about motor shaft
+    r_pulley: float    # m       effective pulley radius (x = r * motor angle)
+    m_pend: float      # kg
+    l_com: float       # m       pivot -> COM
+    J_com: float       # kg m^2  about COM
+    g: float
+    # friction
+    b_cart: float      # N s/m      viscous cart friction
+    F_coul: float      # N          Coulomb cart friction (smoothed with tanh)
+    v_eps: float       # m/s        Coulomb smoothing width
+    b_pend: float      # N m s/rad  viscous pivot friction
+    T_pend_coul: float  # N m       Coulomb pivot friction (smoothed with tanh)
+    w_eps: float       # rad/s      pivot Coulomb smoothing width
+    # limits
+    x_max: float       # m   soft track limit either side of centre (NMPC)
+    x_hard: float      # m   watchdog trip -> quick stop
+    x_stop: float      # m   mechanical end stop
+    e_stop: float      # -   end-stop restitution
+    tau_rated: float   # N m overwritten from 0x6076 at start-up
+    tau_max_rated: float   # torque limit as a multiple of rated
+    tau_rate_rated: float  # torque slew limit, multiples of tau_max per second
+
+    @classmethod
+    def from_dict(cls, cfg: dict, **overrides) -> "RigParams":
+        names = {f.name for f in fields(cls)}
+        vals = {}
+        for sec in _RIG_SECTIONS:
+            for k, v in (cfg.get(sec) or {}).items():
+                if k in names:
+                    vals[k] = float(v)
+                elif k not in _OTHER_KEYS:
+                    raise KeyError(f"params.yaml: unknown key {sec}.{k}")
+        vals.update(overrides)
+        missing = names - vals.keys()
+        if missing:
+            raise KeyError(f"params.yaml: missing {sorted(missing)}")
+        return cls(**vals)
+
+    @classmethod
+    def from_yaml(cls, path=None, **overrides) -> "RigParams":
+        return cls.from_dict(load_yaml(path), **overrides)
 
     @property
     def M_eff(self) -> float:
@@ -114,15 +164,23 @@ class RigParams:
 # ======================================================================================
 # 2. Dynamics - single source of truth for NumPy and CasADi
 # ======================================================================================
+def gen_forces(th, xd, thd, tau, p: RigParams, sin=np.sin, tanh=np.tanh):
+    """Right-hand sides F (cart) and G (pendulum) of the equations of motion above."""
+    ml = p.m_pend * p.l_com
+    s = sin(th)
+    F = tau / p.r_pulley - p.b_cart * xd - p.F_coul * tanh(xd / p.v_eps) + ml * s * thd ** 2
+    G = ml * p.g * s - p.b_pend * thd - p.T_pend_coul * tanh(thd / p.w_eps)
+    return F, G
+
+
 def f_cont(z, u, p: RigParams, sin=np.sin, cos=np.cos, tanh=np.tanh):
     """Continuous-time dynamics of the augmented state z = [x, th, xd, thd, tau], u = dtau/dt.
     Returns a list so the caller can wrap it with np.array or casadi.vertcat."""
     x, th, xd, thd, tau = z[0], z[1], z[2], z[3], z[4]
     Mt = p.M_eff + p.m_pend
     ml = p.m_pend * p.l_com
-    s, c = sin(th), cos(th)
-    F = tau / p.r_pulley - p.b_cart * xd - p.F_coul * tanh(xd / p.v_eps) + ml * s * thd ** 2
-    G = ml * p.g * s - p.b_pend * thd
+    c = cos(th)
+    F, G = gen_forces(th, xd, thd, tau, p, sin, tanh)
     D = Mt * p.J_piv - (ml * c) ** 2
     xdd = (p.J_piv * F - ml * c * G) / D
     thdd = (Mt * G - ml * c * F) / D
@@ -190,6 +248,17 @@ class MaxposScaling:
     vel_units: str = "rpm"              # "rpm" (0x60A9 default) or "inc_s"
     tau_max_Nm: float = math.inf
 
+    @classmethod
+    def from_yaml(cls, p: RigParams, path=None, cfg: dict | None = None, **overrides):
+        """Encoder settings from params.yaml; calibration offsets/signs stay at their defaults
+        unless overridden."""
+        e = (cfg if cfg is not None else load_yaml(path))["encoders"]
+        kw = dict(r_pulley=p.r_pulley, tau_rated_Nm=p.tau_rated, tau_max_Nm=p.tau_max,
+                  enc1_cpt=int(e["cart_cpt"]), enc2_ppr=int(e["pend_ppr"]), quad=int(e["quad"]),
+                  vel_units=str(e["vel_units"]))
+        kw.update(overrides)
+        return cls(**kw)
+
     @property
     def cart_inc_per_rev(self) -> int:
         return self.quad * self.enc1_cpt
@@ -241,6 +310,41 @@ class MaxposScaling:
         tau = max(-self.tau_max_Nm, min(self.tau_max_Nm, tau_Nm))
         pm = int(round(1000.0 * self.cart_sign * tau / self.tau_rated_Nm))
         return max(-32768, min(32767, pm))
+
+    def torque_from_target(self, pm: int) -> float:
+        """Inverse of target_torque (what the drive actually applies, before its limits)."""
+        return self.cart_sign * pm * self.tau_rated_Nm / 1000.0
+
+    # --- velocity command (CSV mode, 0x60FF Target Velocity, INT32 in vel_units) -------
+    def target_velocity(self, v_cart: float) -> int:
+        """Cart velocity [m/s] -> 0x60FF in the motor's velocity units."""
+        rev_s = self.cart_sign * v_cart / (2 * math.pi * self.r_pulley)
+        if self.vel_units == "rpm":
+            return int(round(60.0 * rev_s))
+        if self.vel_units == "inc_s":
+            return int(round(rev_s * self.cart_inc_per_rev))
+        raise ValueError(self.vel_units)
+
+    def velocity_from_target(self, v: int) -> float:
+        return self.cart_vel(v)
+
+    # --- inverses used by the simulator to synthesise PDO values ------------------------
+    def cart_inc(self, x: float) -> float:
+        """Cart position [m] -> fractional count (the encoder floors this)."""
+        return self.cart_inc_centre + self.cart_sign * x / (2 * math.pi * self.r_pulley) \
+            * self.cart_inc_per_rev
+
+    def pend_inc(self, th: float) -> float:
+        return self.pend_inc_hanging + self.pend_sign * (th - math.pi) / (2 * math.pi) \
+            * self.pend_inc_per_rev
+
+    def vel_report(self, inc_per_s: float, inc_per_rev: int) -> float:
+        """Count rate -> value reported in 0x606C / 0x60E5 (not yet rounded)."""
+        if self.vel_units == "rpm":
+            return 60.0 * inc_per_s / inc_per_rev
+        if self.vel_units == "inc_s":
+            return inc_per_s
+        raise ValueError(self.vel_units)
 
 
 # ======================================================================================
@@ -384,8 +488,8 @@ def control_loop(io, ctrl: NmpcController, sc: MaxposScaling, p: RigParams, peri
 # ======================================================================================
 # 6. Self-tests and simulation
 # ======================================================================================
-def run_checks():
-    p = RigParams()
+def run_checks(params=None):
+    p = RigParams.from_yaml(params)
     ok = True
 
     def report(name, passed, detail):
@@ -394,7 +498,7 @@ def run_checks():
         print(f"[{'PASS' if passed else 'FAIL'}] {name}: {detail}")
 
     # (a) Energy conservation with friction and damping off, zero torque
-    q = RigParams(b_cart=0.0, F_coul=0.0, b_pend=0.0)
+    q = replace(p, b_cart=0.0, F_coul=0.0, b_pend=0.0, T_pend_coul=0.0)
     s = np.array([0.0, 2.5, 0.3, -1.0])
     E0 = energy(s, q)
     dt, T = 1e-4, 5.0
@@ -429,13 +533,13 @@ def run_checks():
     print(f"       K = {np.array2string(K.ravel(), precision=3)}  (state [x, th, xd, thd])")
 
     # (d) Scaling round trips
-    sc = MaxposScaling(r_pulley=p.r_pulley, tau_rated_Nm=p.tau_rated, tau_max_Nm=p.tau_max)
+    sc = MaxposScaling.from_yaml(p, params, vel_units="rpm")
     rev_x = 2 * math.pi * p.r_pulley
     c1 = abs(sc.cart_pos(sc.cart_inc_per_rev) - rev_x) < 1e-12
     c2 = abs(sc.pend_angle(sc.pend_inc_per_rev // 2) - 2 * math.pi) < 1e-12   # half turn from hanging
     c3 = abs(sc.pend_angle(0) - math.pi) < 1e-12
     c4 = abs(sc.cart_vel(60.0) - rev_x) < 1e-12                                # 60 rpm = 1 rev/s
-    sc_i = MaxposScaling(r_pulley=p.r_pulley, tau_rated_Nm=p.tau_rated, vel_units="inc_s")
+    sc_i = MaxposScaling.from_yaml(p, params, vel_units="inc_s")
     c5 = abs(sc_i.pend_vel(sc_i.pend_inc_per_rev) - 2 * math.pi) < 1e-12
     c6 = sc.target_torque(p.tau_rated) == 1000 and sc.target_torque(10.0) == round(1000 * p.tau_max_rated)
     report("encoder / torque scaling", all([c1, c2, c3, c4, c5, c6]),
@@ -448,8 +552,8 @@ def run_checks():
     return ok
 
 
-def run_sim(T=6.0, period=0.005):
-    p = RigParams()
+def run_sim(T=6.0, period=0.005, params=None):
+    p = RigParams.from_yaml(params)
     ctrl = NmpcController(p)
     s = np.array([0.0, math.pi - 0.05, 0.0, 0.0])
     log, times = [], []
@@ -475,8 +579,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="model and scaling self-test (NumPy/SciPy only)")
     ap.add_argument("--sim", action="store_true", help="closed-loop swing-up sim (needs acados)")
+    ap.add_argument("--params", default=None, help="parameter file (default: params.yaml)")
     a = ap.parse_args()
     if a.sim:
-        run_sim()
+        run_sim(params=a.params)
     else:
-        raise SystemExit(0 if run_checks() else 1)
+        raise SystemExit(0 if run_checks(a.params) else 1)

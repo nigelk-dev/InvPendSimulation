@@ -1,0 +1,62 @@
+# params.yaml - single source of truth for the MAXPOS 50/5 linear inverted pendulum rig.
+#
+# Read by:
+#   cartpole_nmpc.py   RigParams.from_yaml() / MaxposScaling.from_yaml()  (NMPC model, LQR, scaling)
+#   invpend_sim        MuJoCo model, Python and MuJoCo plants, drive model, Gymnasium env
+#
+# Units are SI unless stated. Values marked MEASURE / FILL are placeholders to identify on the rig.
+# Point INVPEND_PARAMS at another file to use it instead of this one.
+
+mechanics:
+  m_cart: 1.00        # kg      cart + carriage + moving belt (MEASURE)
+  J_drive: 1.0e-5     # kg m^2  rotor + pulley about the motor shaft (FILL: EC-max 40 datasheet + pulley)
+  r_pulley: 0.015     # m       effective pulley radius, x = r * motor angle (FILL)
+  m_pend: 0.10        # kg      pendulum mass (MEASURE)
+  l_com: 0.15         # m       pivot -> pendulum COM (MEASURE)
+  J_com: 7.5e-4       # kg m^2  pendulum inertia about its COM (0.3 m uniform rod: m L^2 / 12)
+  g: 9.81             # m/s^2
+
+friction:
+  b_cart: 2.0         # N s/m      viscous cart friction (identify)
+  F_coul: 0.5         # N          Coulomb cart friction (identify)
+  v_eps: 0.01         # m/s        tanh smoothing width of the cart Coulomb term
+  b_pend: 1.0e-4      # N m s/rad  viscous pivot friction (identify from free decay)
+  T_pend_coul: 2.0e-4 # N m        Coulomb pivot friction (identify from free decay)
+  w_eps: 0.01         # rad/s      tanh smoothing width of the pivot Coulomb term
+
+limits:
+  x_max: 0.30         # m  soft track limit used by the NMPC (leave margin)
+  x_hard: 0.38        # m  watchdog: |x| beyond this trips a quick stop (software)
+  x_stop: 0.42        # m  mechanical end stops either side of centre (hardware)
+  e_stop: 0.0         # -  coefficient of restitution at the end stops (0 = dead stop)
+
+drive:
+  mode: torque        # torque (CST, 0x6060 = 10) | velocity (CSV, 0x6060 = 9)
+  tau_rated: 0.10     # N m   motor rated torque; overwritten from 0x6076 at start-up on the rig
+  tau_max_rated: 1.5  # -     torque limit as a multiple of rated (respect I2t / 5 A continuous)
+  tau_rate_rated: 30.0  # 1/s torque slew limit used by the NMPC, multiples of tau_max per second
+  current_loop_tau: 1.0e-4  # s  closed current loop modelled as a first-order lag (0 = ideal)
+  v_max: 1.5          # m/s   cart velocity command limit in velocity mode
+  velocity_loop:      # drive-internal PI velocity loop (velocity mode and quick stop), cart units
+    period: 4.0e-4    # s       must be a multiple of sim.physics_dt
+    kp: 100.0         # N/(m/s) (match to the drive's tuned gains: kp_motor = kp * r^2)
+    ki: 2000.0        # N/m
+    filter_tau: 1.0e-3  # s     low-pass on the drive's differenced encoder velocity
+
+encoders:
+  cart_cpt: 5000      # counts per turn of the cart encoder on the motor shaft (AEDL 5810; check 0x3010:01)
+  pend_ppr: 2048      # AMT132Q programmed pulses per revolution (must equal 0x3020:01) (FILL)
+  quad: 4             # MAXPOS counts every quadrature edge
+  vel_units: rpm      # unit of 0x606C / 0x60E5 / 0x60FF: rpm (0x60A9 default) | inc_s
+
+control:
+  period: 1.0e-3      # s     EtherCAT / control cycle (1 kHz)
+  delay_cycles: 1.0   # cycles from sampling the encoders to the command acting (1 to 2; fractional ok)
+  velocity_window: 1  # cycles the drive differences position over for the reported velocity
+
+sim:
+  physics_dt: 1.0e-4  # s   integration step; control.period must be a multiple of it
+  ideal_sensors: false  # true = no encoder / velocity / command quantisation (debugging only)
+  mujoco_friction: smooth  # smooth = tanh Coulomb, identical to cartpole_nmpc.f_cont
+                           # native = MuJoCo frictionloss (true stiction), damping for viscous
+  stop_timeconst: 1.0e-3   # s  MuJoCo end-stop constraint time constant (>= 2 * physics_dt)
